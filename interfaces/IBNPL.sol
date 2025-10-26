@@ -75,7 +75,7 @@ interface IBNPL {
     function loanCounter() external view returns (uint256);
     function merchantCounter() external view returns (uint256);
     function platformRevenue() external view returns (uint256);
-    function usdc() external view returns (address);
+    function pyusd() external view returns (address);
     function mizan() external view returns (address);
     function LTV() external pure returns (uint256);
     function PLATFORM_FEE() external pure returns (uint256);

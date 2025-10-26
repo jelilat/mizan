@@ -2,10 +2,11 @@
 pragma solidity ^0.8.19;
 
 import "openzeppelin/contracts/access/Ownable.sol";
-import "../lib/LongTermLoan.sol";
+import "openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import "../interfaces/IBNPL.sol";
 
-contract MizanDepositToken is ERC20, IMizanDepositToken {
+contract MizanDepositToken is ERC20 {
     address public immutable mizan;
 
     constructor(address _mizan) ERC20("Mizan Deposit Token", "mDEPOSIT") {
@@ -25,7 +26,7 @@ contract MizanDepositToken is ERC20, IMizanDepositToken {
         _burn(from, amount);
     }
 
-    function balanceOf(address account) public view override(ERC20, IMizanDepositToken) returns (uint256) {
+    function balanceOf(address account) public view override(ERC20) returns (uint256) {
         return super.balanceOf(account);
     }
 
@@ -41,7 +42,7 @@ contract MizanDepositToken is ERC20, IMizanDepositToken {
     }
 }
 
-contract MizanLoanToken is ERC20, IMizanLoanToken {
+contract MizanLoanToken is ERC20 {
     address public immutable mizan;
     error NonTransferable();
 
@@ -67,7 +68,7 @@ contract MizanLoanToken is ERC20, IMizanLoanToken {
         super._beforeTokenTransfer(from, to, value);
     }
 
-    function balanceOf(address account) public view override(ERC20, IMizanLoanToken) returns (uint256) {
+    function balanceOf(address account) public view override(ERC20) returns (uint256) {
         return super.balanceOf(account);
     }
 
@@ -83,6 +84,8 @@ contract Mizan is Ownable {
     // Events
     event Staked(address indexed user, uint256 amount, uint256 depositTokens);
     event Unstaked(address indexed user, uint256 amount, uint256 depositTokens);
+    event LoanCreated(address indexed borrower, uint256 amount);
+    event LoanRepaid(address indexed borrower, uint256 amount);
 
     // Token interfaces
     IERC20 public underlyingToken;
@@ -98,6 +101,7 @@ contract Mizan is Ownable {
     uint256 public totalLiquidity;
     uint256 public totalLiquidityTokens;
     uint256 public constant LOAN_RESERVE_RATIO = 70; // 70% of total liquidity
+    uint256 public constant MAX_LOAN_TO_COLLATERAL = 80; // 80% of collateral
 
     // BNPL state
     address public bnplContract;
@@ -164,9 +168,11 @@ contract Mizan is Ownable {
 
         // Check for outstanding loans
         uint256 outstandingLoan = getBorrowedAmount(msg.sender);
-        require(
-            ((_stake - outstandingLoan ) * LongTermLoan.MAX_LOAN_TO_COLLATERAL) / 100 >= tokenAmount, "Outstanding loans"
-        ); 
+        if (outstandingLoan != 0) {
+            require(
+                ((_stake - outstandingLoan ) * MAX_LOAN_TO_COLLATERAL) / 100 >= tokenAmount, "Outstanding loans"
+            );
+        } 
 
         // Calculate withdrawal amount based on pool ratio
         uint256 withdrawAmount = (tokenAmount * (totalLiquidity + bnplRevenue)) / totalLiquidityTokens;
@@ -191,27 +197,37 @@ contract Mizan is Ownable {
         uint256 currentLoans = loanToken.totalSupply();
         require(amount <= availableLoanReserve - currentLoans, "Amount exceeds loan reserve");
 
-        // Disburse loan
-        require(
-            LongTermLoan.requestLoan(
-                IMizanDepositToken(address(depositToken)),
-                IMizanLoanToken(address(loanToken)),
-                underlyingToken,
-                msg.sender,
-                amount
-            ),
-            "Loan request failed"
-        );
+        // Calculate maximum loan based on deposit tokens
+        address borrower = msg.sender;
+        uint256 totalStaked = depositToken.balanceOf(borrower);
+        uint256 totalBorrowed = loanToken.balanceOf(borrower);
+        require(totalStaked >= totalBorrowed, "Borrowed exceeds staked");
+
+        // Calculate maximum borrowable amount based on LTV
+        uint256 maxBorrowable = (totalStaked * MAX_LOAN_TO_COLLATERAL) / 100;
+        require(amount + totalBorrowed <= maxBorrowable, "Insufficient collateral");
+
+        require(underlyingToken.balanceOf(address(this)) >= amount, "Insufficient liquidity");
+
+        // Mint loan token and transfer underlying token
+        loanToken.mint(borrower, amount);
+        underlyingToken.safeTransfer(borrower, amount);
+
+        emit LoanCreated(borrower, amount);
     }
 
     function repayLoan(uint256 amount) public {
         require(amount > 0, "Invalid amount");
-        require(
-            LongTermLoan.repayLoan(
-                address(this), IMizanLoanToken(address(loanToken)), underlyingToken, msg.sender, amount
-            ),
-            "Loan repayment failed"
-        );
+        address borrower = msg.sender;
+        require(loanToken.balanceOf(borrower) >= amount, "Insufficient loan balance");
+
+        // Transfer repayment
+        underlyingToken.safeTransferFrom(borrower, address(this), amount);
+
+        // Burn loan token
+        loanToken.burn(borrower, amount);
+
+        emit LoanRepaid(borrower, amount);
     }
 
     function updateRelayer(address _relayer) public onlyOwner {

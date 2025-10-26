@@ -41,21 +41,21 @@ contract BNPL is Ownable {
     uint256 public merchantCounter;
     uint256 public platformRevenue;
 
-    address public usdc;
+    address public loanToken;
     address public mizan;
     uint256 public constant LTV = 80; // 80% LTV
     uint256 public constant PLATFORM_FEE = 3; // 3% platform fee
 
     event LoanCreated(uint256 loanId, address borrower, uint256 amount, RepaymentPlan plan, uint256 merchantId);
-    event LoanRepaid(uint256 loanId);
+    event LoanRepaid(uint256 loanId, uint256 totalPaid, uint256 nextPaymentDue, bool repaid);
     event CollateralWithdrawn(uint256 loanId);
     event MerchantAdded(uint256 merchantId, string name, address merchantAddress);
     event MerchantRemoved(uint256 merchantId);
     event MerchantEarningsWithdrawn(uint256 merchantId, uint256 amount);
 
-    constructor(address _usdc) Ownable() {
-        usdc = _usdc;
-        whitelistedTokens[usdc] = true;
+    constructor(address _loanToken) Ownable() {
+        loanToken = _loanToken;
+        whitelistedTokens[loanToken] = true;
     }
 
     function whitelistToken(address token, address priceFeed) external onlyOwner {
@@ -73,13 +73,15 @@ contract BNPL is Ownable {
     }
 
     function calculateLoanEligibility(address user, uint256 outstandingLoan) private view returns (uint256) {
-        // support only usdc for now. TODO
+        // support only loanToken for now. TODO
         // Assuming the stablecoins are 1:1
         uint256 mizanStake = IMizan(payable(mizan)).getStakedAmount(user);
         uint256 mizanDebt = IMizan(payable(mizan)).getBorrowedAmount(user);
         uint256 totalDebt = mizanDebt + outstandingLoan;
         uint256 maxLoanAmount = mizanStake > totalDebt ? mizanStake - totalDebt : 0;
 
+        // TODO: This doesn't update the user's loan balance in Mizan
+        // TODO: support uncolaterallised loans
         return maxLoanAmount;
     }
 
@@ -100,12 +102,12 @@ contract BNPL is Ownable {
 
         // Check if user has approved sufficient loan amount
         require(
-            IERC20(usdc).allowance(msg.sender, address(this)) >= loanAmount, "Insufficient allowance"
+            IERC20(loanToken).allowance(msg.sender, address(this)) >= loanAmount, "Insufficient allowance"
         );
 
         Loan storage loan = loans[loanCounter];
         loan.borrower = msg.sender;
-        loan.loanToken = usdc;
+        loan.loanToken = loanToken;
         loan.loanAmount = loanAmount;
         loan.merchantId = merchantId;
         loan.disbursedAt = block.timestamp;
@@ -116,14 +118,14 @@ contract BNPL is Ownable {
         } else if (plan == RepaymentPlan.FourInstalments) {
             loan.nextPaymentDueAt = loan.disbursedAt + 14 days;
             uint256 firstPayment = loan.loanAmount / 4;
-            IERC20(usdc).transferFrom(msg.sender, address(this), firstPayment);
+            IERC20(loanToken).transferFrom(msg.sender, address(this), firstPayment);
             outstandingLoan -= firstPayment;
 
             loan.repaidAmount = firstPayment;
             uint256 platformFee = (firstPayment * PLATFORM_FEE) / 100;
             platformRevenue += platformFee;
         } else {
-            IERC20(usdc).transferFrom(msg.sender, address(this), loanAmount);
+            IERC20(loanToken).transferFrom(msg.sender, address(this), loanAmount);
             loan.repaid = true;
             loan.repaidAmount = loanAmount;
             uint256 platformFee = (loanAmount * PLATFORM_FEE) / 100;
@@ -154,12 +156,11 @@ contract BNPL is Ownable {
             amountToRepay = loan.loanAmount / 4;
         }
 
-        IERC20(usdc).transferFrom(loan.borrower, address(this), amountToRepay);
+        IERC20(loanToken).transferFrom(loan.borrower, address(this), amountToRepay);
         loan.repaidAmount += amountToRepay;
 
         if (loan.repaidAmount >= loan.loanAmount) {
             loan.repaid = true;
-            emit LoanRepaid(loanId);
 
             outstandingLoans[loan.borrower] -= amountToRepay;
 
@@ -168,6 +169,8 @@ contract BNPL is Ownable {
         } else {
             loan.nextPaymentDueAt += 14 days;
         }
+        
+        emit LoanRepaid(loanId, loan.repaidAmount, loan.nextPaymentDueAt, loan.repaid);
     }
 
     function addMerchant(string memory name) public {
@@ -205,10 +208,10 @@ contract BNPL is Ownable {
         merchant.totalEarnings = 0;
         merchant.nextWithdrawDate = block.timestamp + 30 days;
 
-        if (IERC20(usdc).balanceOf(address(this)) < amountToWithdraw) {
+        if (IERC20(loanToken).balanceOf(address(this)) < amountToWithdraw) {
             requestLoanFromMizan(merchantId);
         } else {
-            IERC20(usdc).transfer(merchant.merchantAddress, amountToWithdraw);
+            IERC20(loanToken).transfer(merchant.merchantAddress, amountToWithdraw);
         }
 
         uint256 lpReward = (platformRevenue * 50) / 100;
